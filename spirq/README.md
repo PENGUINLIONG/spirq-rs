@@ -3,7 +3,9 @@
 [![Crate](https://img.shields.io/crates/v/spirq)](https://crates.io/crates/spirq)
 [![Documentation](https://docs.rs/spirq/badge.svg)](https://docs.rs/spirq)
 
-SPIR-Q is a light weight library for SPIR-V pipeline metadata query, supporting upto SPIR-V 1.5 specification aligned with Vulkan 1.3.
+SPIR-Q is a lightweight library for querying pipeline metadata from Vulkan
+shaders. It supports a subset of SPIR-V 1.6, including FP8 buffer types and
+resources used by cooperative matrices and NVIDIA tensor addressing.
 
 ## Why SPIR-Q?
 

@@ -85,6 +85,34 @@ fn test_vs_input_loc() {
     assert!(!locations.contains(&InterfaceLocation::new(1, 1)));
 }
 #[test]
+fn test_vs_input_loc_shared_float() {
+    let entry = gen_one_entry!(
+        vert,
+        r#"
+        #version 450 core
+        layout(location=0, component=0)
+        in float a;
+        layout(location=0, component=1)
+        in vec3 b;
+        void main() { gl_Position = vec4(a, b); }
+    "#
+    );
+    let locations = entry
+        .vars
+        .into_iter()
+        .filter_map(|x| {
+            if let Variable::Input { location, .. } = x {
+                Some(location)
+            } else {
+                None
+            }
+        })
+        .collect::<HashSet<_>>();
+    assert_eq!(locations.len(), 2);
+    assert!(locations.contains(&InterfaceLocation::new(0, 0)));
+    assert!(locations.contains(&InterfaceLocation::new(0, 1)));
+}
+#[test]
 fn test_fs_output_loc() {
     // Note that fragment shader location-sharing outputs must have the same
     // type.

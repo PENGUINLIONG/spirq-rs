@@ -3,7 +3,7 @@
 //! SPIR-Q is a light weight library for SPIR-V pipeline metadata query, which
 //! can be very useful for dynamic graphics/compute pipeline construction,
 //! shader debugging and so on. SPIR-Q is currently compatible with a subset of
-//! SPIR-V 1.5, with most of graphics capabilities but no OpenCL kernel
+//! SPIR-V 1.6, with most of graphics capabilities but no OpenCL kernel
 //! capabilities covered.
 //!
 //! ## How-to

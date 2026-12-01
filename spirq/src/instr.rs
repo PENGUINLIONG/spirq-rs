@@ -106,6 +106,7 @@ define_ops! {
     OpTypeFloat {
         ty_id: TypeId = read_u32(),
         bits: u32 = read_u32(),
+        encoding_words: &'a [u32] = read_list(),
     }
     OpTypeVector {
         ty_id: TypeId = read_u32(),
@@ -202,6 +203,19 @@ define_ops! {
         return_id: InstrId = read_u32(),
         func_id: FunctionId = read_u32(),
     }
+    OpCooperativeMatrixPerElementOpNV {
+        _return_ty_id: TypeId = read_u32(),
+        _return_id: InstrId = read_u32(),
+        _matrix_id: InstrId = read_u32(),
+        func_id: FunctionId = read_u32(),
+    }
+    OpCooperativeMatrixReduceNV {
+        _return_ty_id: TypeId = read_u32(),
+        _return_id: InstrId = read_u32(),
+        _matrix_id: InstrId = read_u32(),
+        _reduce: u32 = read_u32(),
+        func_id: FunctionId = read_u32(),
+    }
     OpLoad {
         return_ty_id: TypeId = read_u32(),
         return_id: InstrId = read_u32(),
@@ -252,5 +266,52 @@ define_ops! {
     }
     OpTypeRayQueryKHR {
         ty_id: TypeId = read_u32(),
+    }
+}
+
+pub struct OpCooperativeMatrixLoadTensorNV {
+    pub pointer_id: VariableId,
+    pub decode_fn: Option<FunctionId>,
+}
+
+impl TryFrom<&Instr> for OpCooperativeMatrixLoadTensorNV {
+    type Error = spq_core::error::Error;
+
+    fn try_from(instr: &Instr) -> spq_core::error::Result<Self> {
+        const ACCESS_WITH_OPERAND: MemoryAccess = MemoryAccess::ALIGNED
+            .union(MemoryAccess::MAKE_POINTER_AVAILABLE)
+            .union(MemoryAccess::MAKE_POINTER_VISIBLE)
+            .union(MemoryAccess::ALIAS_SCOPE_INTEL_MASK)
+            .union(MemoryAccess::NO_ALIAS_INTEL_MASK);
+
+        let mut operands = instr.operands();
+        let _result_ty_id = operands.read_id()?;
+        let _result_id = operands.read_id()?;
+        let pointer_id = operands.read_id()?;
+        let _object_id = operands.read_id()?;
+        let _layout_id = operands.read_id()?;
+
+        let access = MemoryAccess::from_bits(operands.read_u32()?)
+            .ok_or_else(|| anyhow!("invalid tensor load memory access mask"))?;
+        for _ in 0..(access & ACCESS_WITH_OPERAND).bits().count_ones() {
+            operands.read_u32()?;
+        }
+
+        let addressing = TensorAddressingOperands::from_bits(operands.read_u32()?)
+            .ok_or_else(|| anyhow!("invalid tensor addressing mask"))?;
+        if addressing.contains(TensorAddressingOperands::TENSOR_VIEW) {
+            operands.read_id()?;
+        }
+
+        let decode_fn = if addressing.contains(TensorAddressingOperands::DECODE_FUNC) {
+            Some(operands.read_id()?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            pointer_id,
+            decode_fn,
+        })
     }
 }

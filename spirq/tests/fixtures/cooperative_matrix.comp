@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_float_e5m2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+
+layout(local_size_x = 128) in;
+layout(set = 2, binding = 3, std430) readonly buffer Input {
+    float values[16 * 16];
+} input_buf;
+layout(set = 2, binding = 4, std430) writeonly buffer Output {
+    floate4m3_t values[16 * 16];
+    floate5m2_t other_encoding;
+} output_buf;
+layout(set = 2, binding = 5, std430) readonly buffer DecodeBias {
+    float value;
+} decode_bias;
+layout(set = 2, binding = 6, std430) readonly buffer ReduceLimit {
+    float value;
+} reduce_limit;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer InputElement {
+    float value;
+};
+layout(buffer_reference, scalar) readonly buffer Bias {
+    float value;
+};
+layout(push_constant, scalar) uniform Params {
+    float offset;
+    Bias bias;
+    vec3 extra;
+} pc;
+
+float apply_bias(const in uint row, const in uint col, const in float value) {
+    return value + pc.offset + pc.bias.value + pc.extra.x;
+}
+
+float decode_input(const in InputElement element, const in uint block_coord[2],
+                   const in uint coord_in_block[2]) {
+    return element.value + decode_bias.value;
+}
+
+float reduce_values(const in float left, const in float right) {
+    return min(min(left, right), reduce_limit.value);
+}
+
+void main() {
+    tensorLayoutNV<2> dimensions =
+        setTensorLayoutDimensionNV(createTensorLayoutNV(2), 16, 16);
+    tensorViewNV<2, false, 0, 1> view = createTensorViewNV(2, false, 0, 1);
+    coopmat<float, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> input_matrix;
+    coopmat<float, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> biased;
+    coopmat<float, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> decoded;
+    coopmat<float, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> reduced;
+    coopmat<floate4m3_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseAccumulator> narrowed;
+    coopMatLoadTensorNV(input_matrix, input_buf.values, 0, dimensions, view);
+    coopMatPerElementNV(biased, input_matrix, apply_bias);
+    coopMatLoadTensorNV(decoded, input_buf.values, 0, dimensions, view, decode_input);
+    coopMatReduceNV(reduced, biased + decoded, gl_CooperativeMatrixReduceRowNV, reduce_values);
+    saturatedConvertEXT(narrowed, reduced);
+    coopMatStoreTensorNV(narrowed, output_buf.values, 0, dimensions);
+}
