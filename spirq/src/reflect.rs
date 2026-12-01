@@ -16,7 +16,7 @@ use crate::{
     instr::*,
     parse::Instr,
     reflect_cfg::ReflectConfig,
-    spirv::{self, Op},
+    spirv::{self, FPEncoding, Op},
     ty::{
         AccelStructType, AccessType, ArrayType, CombinedImageSamplerType, DescriptorType,
         DeviceAddressType, ImageType, MatrixAxisOrder, MatrixType, PointerType, RayQueryType,
@@ -77,7 +77,11 @@ fn is_ty_op(op: Op) -> bool {
         Op::TypeNamedBarrier => true,
         Op::TypeRayQueryKHR => true,
         Op::TypeAccelerationStructureKHR => true,
+        Op::TypeHitObjectEXT => true,
+        Op::TypeCooperativeMatrixKHR => true,
         Op::TypeCooperativeMatrixNV => true,
+        Op::TypeTensorLayoutNV => true,
+        Op::TypeTensorViewNV => true,
         Op::TypeVmeImageINTEL => true,
         Op::TypeAvcImePayloadINTEL => true,
         Op::TypeAvcRefPayloadINTEL => true,
@@ -100,6 +104,7 @@ fn is_const_op(op: Op) -> bool {
         Op::ConstantFalse => true,
         Op::Constant => true,
         Op::ConstantComposite => true,
+        Op::ConstantCompositeReplicateEXT => true,
         Op::ConstantSampler => true,
         Op::ConstantNull => true,
         Op::ConstantPipeStorage => true,
@@ -107,6 +112,7 @@ fn is_const_op(op: Op) -> bool {
         Op::SpecConstantFalse => true,
         Op::SpecConstant => true,
         Op::SpecConstantComposite => true,
+        Op::SpecConstantCompositeReplicateEXT => true,
         Op::SpecConstantOp => true,
         _ => false,
     }
@@ -128,12 +134,6 @@ fn is_atomic_load_op(op: Op) -> bool {
         Op::AtomicAnd => true,
         Op::AtomicOr => true,
         Op::AtomicXor => true,
-        _ => false,
-    }
-}
-fn is_atomic_store_op(op: Op) -> bool {
-    match op {
-        Op::AtomicStore => true,
         _ => false,
     }
 }
@@ -168,8 +168,16 @@ fn broken_nested_ty(id: TypeId) -> Error {
     Error::msg(format!("broken nested type: {}", id))
 }
 impl<'a> ReflectIntermediate<'a> {
-    fn populate_one_ty(&mut self, instr: &Instr) -> Result<()> {
-        match instr.op() {
+    fn populate_opaque_ty(&mut self, opcode: Op, instr: &Instr, min_operands: usize) -> Result<()> {
+        let mut operands = instr.operands();
+        if operands.len() < min_operands {
+            return Err(anyhow!("truncated operands for {:?}", opcode));
+        }
+        self.ty_reg.set(operands.read_id()?, Type::Opaque(opcode))
+    }
+
+    fn populate_one_ty(&mut self, opcode: Op, instr: &Instr) -> Result<()> {
+        match opcode {
             Op::TypeFunction => {}
             Op::TypeVoid => {
                 let op = OpTypeVoid::try_from(instr)?;
@@ -191,7 +199,16 @@ impl<'a> ReflectIntermediate<'a> {
             }
             Op::TypeFloat => {
                 let op = OpTypeFloat::try_from(instr)?;
-                let scalar_ty = ScalarType::Float { bits: op.bits };
+                let scalar_ty = match op.encoding_words {
+                    [] => ScalarType::Float { bits: op.bits },
+                    [encoding] => ScalarType::EncodedFloat {
+                        bits: op.bits,
+                        encoding: FPEncoding::from_u32(*encoding).ok_or_else(|| {
+                            anyhow!("unknown floating-point encoding {}", encoding)
+                        })?,
+                    },
+                    _ => return Err(anyhow!("too many operands for OpTypeFloat")),
+                };
                 self.ty_reg.set(op.ty_id, Type::Scalar(scalar_ty))?;
             }
             Op::TypeVector => {
@@ -497,17 +514,21 @@ impl<'a> ReflectIntermediate<'a> {
                 let op = OpTypeRayQueryKHR::try_from(instr)?;
                 self.ty_reg.set(op.ty_id, Type::RayQuery(RayQueryType {}))?;
             }
-            _ => return Err(anyhow!("unexpected opcode {:?}", instr.op())),
+            Op::TypeHitObjectEXT => self.populate_opaque_ty(opcode, instr, 1)?,
+            Op::TypeCooperativeMatrixKHR => self.populate_opaque_ty(opcode, instr, 6)?,
+            Op::TypeCooperativeMatrixNV => self.populate_opaque_ty(opcode, instr, 5)?,
+            Op::TypeTensorLayoutNV => self.populate_opaque_ty(opcode, instr, 3)?,
+            Op::TypeTensorViewNV => self.populate_opaque_ty(opcode, instr, 4)?,
+            _ => return Err(anyhow!("unexpected opcode {:?}", opcode)),
         }
         Ok(())
     }
-    fn populate_one_const(&mut self, instr: &Instr) -> Result<()> {
-        let opcode = instr.op();
+    fn populate_one_const(&mut self, opcode: Op, instr: &Instr) -> Result<()> {
         match opcode {
             Op::ConstantTrue | Op::ConstantFalse | Op::Constant => {
                 let op = OpConstantScalarCommonSPQ::try_from(instr)?;
                 let ty = self.ty_reg.get(op.ty_id)?.clone();
-                let value = match instr.op() {
+                let value = match opcode {
                     Op::ConstantTrue => ConstantValue::from(true),
                     Op::ConstantFalse => ConstantValue::from(false),
                     Op::Constant => ConstantValue::from(op.value).to_typed(&ty)?,
@@ -529,6 +550,7 @@ impl<'a> ReflectIntermediate<'a> {
                 Ok(())
             }
             Op::ConstantComposite
+            | Op::ConstantCompositeReplicateEXT
             | Op::ConstantSampler
             | Op::ConstantNull
             | Op::ConstantPipeStorage => Ok(()),
@@ -559,7 +581,7 @@ impl<'a> ReflectIntermediate<'a> {
                 Ok(())
             }
             // `SpecId` decorations will be specified to each of the constituents so we don't have to register a `Constant` for the composite of them. `Constant` is registered only for those will be interacting with Vulkan.
-            Op::SpecConstantComposite => Ok(()),
+            Op::SpecConstantComposite | Op::SpecConstantCompositeReplicateEXT => Ok(()),
             Op::SpecConstantOp => {
                 let op = OpSpecConstantHeadSPQ::try_from(instr)?;
                 let opcode = Op::from_u32(op.opcode)
@@ -570,7 +592,7 @@ impl<'a> ReflectIntermediate<'a> {
                     .interpret(opcode, result_id, result_ty, &instr.as_ref()[4..])?;
                 Ok(())
             }
-            _ => Err(anyhow!("unexpected opcode {:?}", instr.op())),
+            _ => Err(anyhow!("unexpected opcode {:?}", opcode)),
         }
     }
     fn populate_one_var(&mut self, instr: &Instr) -> Result<()> {
@@ -608,7 +630,7 @@ impl FunctionInspector {
 }
 impl Inspector for FunctionInspector {
     fn inspect(&mut self, itm: &mut ReflectIntermediate<'_>, instr: &Instr) -> Result<()> {
-        let opcode = instr.op();
+        let opcode = instr.try_op()?;
         match opcode {
             Op::Function => {
                 let op = OpFunction::try_from(instr)?;
@@ -632,38 +654,59 @@ impl Inspector for FunctionInspector {
                 }
             }
             _ => {
-                if let Some((_func_id, func)) = self.cur_func.as_mut() {
-                    let op = instr.op();
-                    if op == Op::AccessChain {
+                let (_, func) = self
+                    .cur_func
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("unexpected opcode {:?}", opcode))?;
+                let pointer_id = match opcode {
+                    Op::CooperativeMatrixPerElementOpNV => {
+                        let op = OpCooperativeMatrixPerElementOpNV::try_from(instr)?;
+                        func.callees.insert(op.func_id);
+                        None
+                    }
+                    Op::CooperativeMatrixReduceNV => {
+                        let op = OpCooperativeMatrixReduceNV::try_from(instr)?;
+                        func.callees.insert(op.func_id);
+                        None
+                    }
+                    Op::AccessChain
+                    | Op::InBoundsAccessChain
+                    | Op::PtrAccessChain
+                    | Op::InBoundsPtrAccessChain => {
                         let op = OpAccessChain::try_from(instr)?;
-                        if self
+                        let base = self
                             .access_chain_map
-                            .insert(op.var_id, op.accessed_var_id)
-                            .is_some()
-                        {
+                            .get(&op.accessed_var_id)
+                            .copied()
+                            .unwrap_or(op.accessed_var_id);
+                        if self.access_chain_map.insert(op.var_id, base).is_some() {
                             return Err(anyhow!("duplicate access chain at a same id"));
                         }
-                    } else if op == Op::Load || is_atomic_load_op(op) {
-                        let op = OpLoad::try_from(instr)?;
-                        let mut var_id = op.var_id;
-                        // Resolve the access chain transitively until
-                        // reaching the base variable.
-                        while let Some(&x) = self.access_chain_map.get(&var_id) {
-                            var_id = x
-                        }
-                        func.accessed_vars.insert(var_id);
-                    } else if op == Op::Store || is_atomic_store_op(op) {
-                        let op = OpStore::try_from(instr)?;
-                        let mut var_id = op.var_id;
-                        // Resolve the access chain transitively until
-                        // reaching the base variable.
-                        while let Some(&x) = self.access_chain_map.get(&var_id) {
-                            var_id = x
-                        }
-                        func.accessed_vars.insert(var_id);
+                        None
                     }
-                } else {
-                    return Err(anyhow!("unexpected opcode {:?}", instr.op()));
+                    Op::CooperativeMatrixLoadTensorNV => {
+                        let op = OpCooperativeMatrixLoadTensorNV::try_from(instr)?;
+                        func.callees.extend(op.decode_fn);
+                        Some(op.pointer_id)
+                    }
+                    Op::Load | Op::CooperativeMatrixLoadKHR | Op::CooperativeMatrixLoadNV => {
+                        Some(OpLoad::try_from(instr)?.var_id)
+                    }
+                    Op::Store
+                    | Op::AtomicStore
+                    | Op::CooperativeMatrixStoreKHR
+                    | Op::CooperativeMatrixStoreNV
+                    | Op::CooperativeMatrixStoreTensorNV => Some(OpStore::try_from(instr)?.var_id),
+                    op if is_atomic_load_op(op) => Some(OpLoad::try_from(instr)?.var_id),
+                    _ => None,
+                };
+                if let Some(pointer_id) = pointer_id {
+                    let var_id = self
+                        .access_chain_map
+                        .get(&pointer_id)
+                        .copied()
+                        .unwrap_or(pointer_id);
+                    func.accessed_vars.insert(var_id);
                 }
             }
         }
@@ -849,7 +892,7 @@ impl<'a> ReflectIntermediate<'a> {
 
         // 1. All OpCapability instructions.
         while let Some(instr) = instrs.peek() {
-            if instr.op() == Op::Capability {
+            if instr.try_op()? == Op::Capability {
                 instrs.next()?;
             } else {
                 break;
@@ -857,7 +900,7 @@ impl<'a> ReflectIntermediate<'a> {
         }
         // 2. Optional OpExtension instructions (extensions to SPIR-V).
         while let Some(instr) = instrs.peek() {
-            if instr.op() == Op::Extension {
+            if instr.try_op()? == Op::Extension {
                 instrs.next()?;
             } else {
                 break;
@@ -865,7 +908,7 @@ impl<'a> ReflectIntermediate<'a> {
         }
         // 3. Optional OpExtInstImport instructions.
         while let Some(instr) = instrs.peek() {
-            if instr.op() == Op::ExtInstImport {
+            if instr.try_op()? == Op::ExtInstImport {
                 let op = OpExtInstImport::try_from(instr)?;
                 self.interp
                     .import_ext_instr_set(op.instr_set_id, op.name.to_owned())?;
@@ -878,7 +921,7 @@ impl<'a> ReflectIntermediate<'a> {
         // NOTE: (penguinliong): We relax the requirement here for better
         // flexibility as a tool.
         if let Some(instr) = instrs.peek() {
-            if instr.op() == Op::MemoryModel {
+            if instr.try_op()? == Op::MemoryModel {
                 let op = OpMemoryModel::try_from(instr)?;
                 match op.addr_model {
                     spirv::AddressingModel::Logical => {}
@@ -895,7 +938,7 @@ impl<'a> ReflectIntermediate<'a> {
         }
         // 5. All entry point declarations, using OpEntryPoint.
         while let Some(instr) = instrs.peek() {
-            if instr.op() == Op::EntryPoint {
+            if instr.try_op()? == Op::EntryPoint {
                 let op = OpEntryPoint::try_from(instr)?;
                 let entry_point_declr = EntryPointDeclaration {
                     exec_model: op.exec_model,
@@ -919,7 +962,7 @@ impl<'a> ReflectIntermediate<'a> {
         // 6. All execution-mode declarations, using OpExecutionMode or
         //    OpExecutionModeId.
         while let Some(instr) = instrs.peek() {
-            let op = instr.op();
+            let op = instr.try_op()?;
             match op {
                 Op::ExecutionMode | Op::ExecutionModeId => {
                     let mut operands = instr.operands();
@@ -959,7 +1002,7 @@ impl<'a> ReflectIntermediate<'a> {
         //   b. All OpName and all OpMemberName.
         //   c. All OpModuleProcessed instructions.
         while let Some(instr) = instrs.peek() {
-            match instr.op() {
+            match instr.try_op()? {
                 Op::String
                 | Op::SourceExtension
                 | Op::Source
@@ -989,7 +1032,7 @@ impl<'a> ReflectIntermediate<'a> {
         // 8. All annotation instructions:
         //   a. All decoration instructions.
         while let Some(instr) = instrs.peek() {
-            match instr.op() {
+            match instr.try_op()? {
                 Op::Decorate => {
                     let op = OpDecorate::try_from(instr)?;
                     let deco = op.deco;
@@ -1007,6 +1050,7 @@ impl<'a> ReflectIntermediate<'a> {
                 | Op::GroupDecorate
                 | Op::GroupMemberDecorate
                 | Op::DecorateId
+                | Op::MemberDecorateIdEXT
                 | Op::DecorateString
                 | Op::MemberDecorateString => {
                     instrs.next()?;
@@ -1024,17 +1068,19 @@ impl<'a> ReflectIntermediate<'a> {
         //   a. OpLine and OpNoLine debug information.
         //   b. Non-semantic instructions with OpExtInst.
         while let Some(instr) = instrs.peek() {
-            let opcode = instr.op();
-            if let Op::Line | Op::NoLine | Op::ExtInst | Op::Undef = opcode {
+            let opcode = instr.try_op()?;
+            if let Op::Line | Op::NoLine | Op::ExtInst | Op::ExtInstWithForwardRefsKHR | Op::Undef =
+                opcode
+            {
                 instrs.next()?;
                 continue;
             }
             if is_ty_op(opcode) {
-                self.populate_one_ty(instr)?;
+                self.populate_one_ty(opcode, instr)?;
             } else if opcode == Op::Variable {
                 self.populate_one_var(instr)?;
             } else if is_const_op(opcode) {
-                self.populate_one_const(instr)?;
+                self.populate_one_const(opcode, instr)?;
             } else {
                 break;
             }
@@ -1065,7 +1111,7 @@ impl<'a> ReflectIntermediate<'a> {
         //   f. Function end, using OpFunctionEnd.
 
         while let Some(instr) = instrs.peek() {
-            let opcode = instr.op();
+            let opcode = instr.try_op()?;
             if let Op::Line | Op::NoLine = opcode {
                 instrs.next()?;
                 continue;
