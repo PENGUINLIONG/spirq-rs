@@ -44,7 +44,11 @@ fn cooperative_matrix_resources() {
         assert_storage_buffer(vars, 5, AccessType::ReadOnly);
         assert_storage_buffer(vars, 6, AccessType::ReadOnly);
         let output_ty = assert_storage_buffer(vars, 4, AccessType::WriteOnly);
-        assert_eq!(vars.len(), 5, "expected a push constant and four descriptors");
+        assert_eq!(
+            vars.len(),
+            5,
+            "expected a push constant and four descriptors"
+        );
         let fields = &output_ty.as_struct().unwrap().members;
         let array = fields[0].ty.as_array().unwrap();
         assert_eq!(array.stride, Some(1));
